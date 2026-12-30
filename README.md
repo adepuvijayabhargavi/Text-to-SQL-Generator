@@ -124,4 +124,4 @@ Tests use mocked LLM calls only and make no real Gemini API requests.
 
 The following screenshot demonstrates the Text-to-SQL Generator interface and its SQL generation output.
 
-![AI-Powered Text-to-SQL Generator]-(image/text-to-sql.demo.png)
+![AI-Powered Text-to-SQL Generator](image/text-to-sql.demo.png)
