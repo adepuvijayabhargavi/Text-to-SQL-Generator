@@ -1,0 +1,24 @@
+[project]
+name = "text-to-sql-generator"
+version = "0.1.0"
+description = "Generate schema-grounded SQL from natural-language questions using Google Gemini; generated SQL is never executed."
+readme = "README.md"
+authors = [
+    { name = "adepuvijayabhargavi", email = "avijayabhargavi83@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "langchain>=1.7.1",
+    "langchain-google-genai>=4.6.1",
+    "pydantic>=2.14.4",
+    "pytest>=9.2.0",
+    "python-dotenv>=1.2.5",
+    "streamlit>=1.45.0",
+]
+
+[project.scripts]
+text-to-sql-generator = "text_to_sql_generator.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
