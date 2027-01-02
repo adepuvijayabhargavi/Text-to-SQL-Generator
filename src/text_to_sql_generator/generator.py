@@ -8,6 +8,7 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import ValidationError
 
+from text_to_sql_generator import observability
 from text_to_sql_generator.llm import build_llm
 from text_to_sql_generator.prompts import build_prompt_template
 from text_to_sql_generator.schemas import GenerationRequest, SQLGenerationResult
@@ -239,26 +240,49 @@ def generate_sql(
     Raises:
         GenerationError: If the model invocation or response parsing fails.
     """
-    refusal = _preflight_refusal(schema_context, question)
+    with observability.span(
+        "preflight_validation",
+        metadata={"stage": "preflight_validation"},
+    ) as preflight:
+        refusal = _preflight_refusal(schema_context, question)
+        preflight.metadata.update({"refused": refusal is not None, "status": "ok"})
     if refusal is not None:
         return refusal
 
-    prompt = build_prompt_template()
-    try:
-        model = llm or build_llm()
-        structured_model = model.with_structured_output(SQLGenerationResult)
-        chain = prompt | structured_model
-        response = chain.invoke({"schema_context": schema_context, "question": question})
-    except GenerationError:
-        raise
-    except Exception as exc:
-        raise GenerationError("Failed to generate SQL from the language model.") from exc
+    with observability.span(
+        "llm_generation",
+        metadata={"stage": "llm_generation"},
+    ) as generation:
+        prompt = build_prompt_template()
+        try:
+            model = llm or build_llm()
+            model_name = getattr(model, "model", None)
+            if isinstance(model_name, str) and model_name:
+                generation.metadata["model"] = model_name
+                observability.update_metadata({"model": model_name})
+            structured_model = model.with_structured_output(SQLGenerationResult)
+            chain = prompt | structured_model
+            response = chain.invoke({"schema_context": schema_context, "question": question})
+        except GenerationError:
+            raise
+        except Exception as exc:
+            raise GenerationError("Failed to generate SQL from the language model.") from exc
 
-    try:
-        result = _coerce_result(response)
-    except GenerationError:
-        raise
-    except Exception as exc:
-        raise GenerationError("Model returned a malformed response.") from exc
+        try:
+            result = _coerce_result(response)
+        except GenerationError:
+            raise
+        except Exception as exc:
+            raise GenerationError("Model returned a malformed response.") from exc
 
-    return validate_result(result, schema_context)
+    with observability.span(
+        "post_validation",
+        metadata={"stage": "post_validation"},
+    ) as validation:
+        validated = validate_result(result, schema_context)
+        validation.metadata.update({
+            "refused": validated.sql_query == "",
+            "sql_generated": bool(validated.sql_query),
+            "status": "ok",
+        })
+    return validated

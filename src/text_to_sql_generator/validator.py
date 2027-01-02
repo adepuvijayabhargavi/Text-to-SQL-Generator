@@ -38,6 +38,13 @@ _SQL_BUILTINS: set[str] = {
 
 _SQL_NON_COLUMN_WORDS: set[str] = _SQL_KEYWORDS | _SQL_BUILTINS
 
+_FORBIDDEN_SQL_KEYWORDS: frozenset[str] = frozenset({
+    "insert", "update", "delete", "drop", "alter", "create", "truncate",
+    "grant", "revoke", "exec", "execute", "call", "attach", "detach",
+    "pragma", "vacuum", "replace", "merge", "copy", "load", "into",
+    "outfile", "dump", "shutdown",
+})
+
 _IDENTIFIER_RE = re.compile(r"\b([A-Za-z_][\w$]*)\b")
 _QUOTED_IDENT_RE = re.compile(r'"([^"]+)"|`([^`]+)`|\[([^\]]+)\]')
 _STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
@@ -471,6 +478,25 @@ def validate_request(schema_context: str, question: str) -> list[str]:
     if not (question or "").strip():
         errors.append("question must not be empty or whitespace-only")
     return errors
+
+
+def is_read_only_single_statement(sql: str) -> bool:
+    """Return whether SQL text is a single read-only statement.
+
+    String literals and comments are masked before keyword scanning so that
+    quoted text cannot bypass the check.
+    """
+    cleaned = _strip_sql_literals_and_comments(sql or "").strip()
+    if not cleaned:
+        return False
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if ";" in cleaned:
+        return False
+    tokens = _IDENTIFIER_RE.findall(cleaned.lower())
+    if not tokens or tokens[0] not in {"select", "with"}:
+        return False
+    return not any(token in _FORBIDDEN_SQL_KEYWORDS for token in tokens)
 
 
 def safe_refusal(explanation: str) -> SQLGenerationResult:
