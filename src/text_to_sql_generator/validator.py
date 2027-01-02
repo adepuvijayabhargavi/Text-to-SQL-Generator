@@ -42,7 +42,9 @@ _FORBIDDEN_SQL_KEYWORDS: frozenset[str] = frozenset({
     "insert", "update", "delete", "drop", "alter", "create", "truncate",
     "grant", "revoke", "exec", "execute", "call", "attach", "detach",
     "pragma", "vacuum", "replace", "merge", "copy", "load", "into",
-    "outfile", "dump", "shutdown",
+    "outfile", "dump", "shutdown", "set", "values", "do", "handler",
+    "lock", "unlock", "kill", "output", "begin", "commit", "rollback",
+    "savepoint", "use", "outputfile",
 })
 
 _IDENTIFIER_RE = re.compile(r"\b([A-Za-z_][\w$]*)\b")
@@ -481,20 +483,23 @@ def validate_request(schema_context: str, question: str) -> list[str]:
 
 
 def is_read_only_single_statement(sql: str) -> bool:
-    """Return whether SQL text is a single read-only statement.
+    """Return whether SQL text is a single read-only SELECT statement.
 
-    String literals and comments are masked before keyword scanning so that
-    quoted text cannot bypass the check.
+    Comments, string literals, and quoted identifiers are masked before keyword
+    scanning so that quoted text cannot bypass the check or cause false rejections.
     """
     cleaned = _strip_sql_literals_and_comments(sql or "").strip()
+    cleaned = _QUOTED_IDENT_RE.sub(" quoted_ident ", cleaned)
     if not cleaned:
         return False
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1].strip()
+    if cleaned.endswith(";") or cleaned.endswith("; "):
+        cleaned = cleaned.rstrip().rstrip(";").rstrip()
     if ";" in cleaned:
         return False
     tokens = _IDENTIFIER_RE.findall(cleaned.lower())
     if not tokens or tokens[0] not in {"select", "with"}:
+        return False
+    if "select" not in tokens:
         return False
     return not any(token in _FORBIDDEN_SQL_KEYWORDS for token in tokens)
 
@@ -621,6 +626,8 @@ def validate_grounding(result: SQLGenerationResult, schema_context: str) -> list
     errors.extend(check_tables_used(result, schema))
 
     if result.sql_query.strip():
+        if not is_read_only_single_statement(result.sql_query):
+            errors.append("Only a single read-only SELECT query is allowed.")
         errors.extend(check_sql_references(result, schema))
 
         # Ensure tables_used is consistent with SQL refs when parsable.

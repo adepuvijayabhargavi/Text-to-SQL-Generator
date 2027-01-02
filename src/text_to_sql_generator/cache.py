@@ -21,8 +21,8 @@ from text_to_sql_generator.validator import is_read_only_single_statement, valid
 logger = logging.getLogger(__name__)
 
 CACHE_KEY_PREFIX = "t2sql:v1"
-PROMPT_VERSION = "1"
-RULES_VERSION = "1"
+PROMPT_VERSION = "2"
+RULES_VERSION = "2"
 DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 DEFAULT_TTL_SECONDS = 3600
 _CONNECT_TIMEOUT_SECONDS = 2

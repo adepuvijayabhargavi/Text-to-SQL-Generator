@@ -11,7 +11,7 @@ from text_to_sql_generator import observability
 from text_to_sql_generator.config import ConfigError
 from text_to_sql_generator.generator import GenerationError
 from text_to_sql_generator.generator import generate_sql as _generate_sql_result
-from text_to_sql_generator.validator import safe_refusal, validate_request
+from text_to_sql_generator.validator import safe_refusal, validate_request, validate_result
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,18 @@ def _normalize_response(result: object) -> dict[str, object]:
         else:
             normalized[field] = value if isinstance(value, str) else ""
     return normalized
+
+
+def _enforce_read_only(response: object, schema_context: str) -> dict[str, object]:
+    """Deterministically revalidate any outgoing response before returning it."""
+    try:
+        validated = validate_result(_normalize_response(response), schema_context)
+        return _normalize_response(validated.model_dump())
+    except Exception:
+        logger.error("Final read-only validation failed.")
+        return safe_refusal(
+            "Cannot generate SQL because an unexpected validation error occurred."
+        ).model_dump()
 
 
 def generate_sql(schema_context: str, question: str) -> dict[str, object]:
@@ -101,13 +113,13 @@ def generate_sql(schema_context: str, question: str) -> dict[str, object]:
                                 if cached is not None:
                                     cache_status = "hit"
                                     lookup.metadata["status"] = "hit"
-                                    response = _normalize_response(cached)
+                                    response = _enforce_read_only(cached, schema_context)
                                     root.metadata.update({
                                         "status": "ok",
                                         "cache_status": cache_status,
                                         "result_type": "sql_generation_result",
-                                        "sql_generated": True,
-                                        "refused": False,
+                                        "sql_generated": bool(response["sql_query"]),
+                                        "refused": not bool(response["sql_query"]),
                                         "tables_count": len(response["tables_used"]),
                                         "conditions_count": len(response["conditions_applied"]),
                                     })
@@ -176,4 +188,11 @@ def generate_sql(schema_context: str, question: str) -> dict[str, object]:
                     tracer.flush()
                 except Exception as exc:
                     logger.warning("Tracing flush failed: %s", observability.redact_secrets(str(exc)))
+            response = _enforce_read_only(response, schema_context)
+            root.metadata.update({
+                "sql_generated": bool(response["sql_query"]),
+                "refused": not bool(response["sql_query"]),
+                "tables_count": len(response["tables_used"]),
+                "conditions_count": len(response["conditions_applied"]),
+            })
             return response

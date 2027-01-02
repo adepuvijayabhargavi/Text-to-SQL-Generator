@@ -142,18 +142,21 @@ def test_build_cache_key_is_deterministic_and_normalizes_inputs() -> None:
 
 
 def test_build_cache_key_changes_when_schema_question_model_or_versions_change(monkeypatch) -> None:
+    original_prompt_version = cache_module.PROMPT_VERSION
+    original_rules_version = cache_module.RULES_VERSION
     base = cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
     assert base != cache_module.build_cache_key("Table users(id, name)", SIMPLE_QUESTION, "model-a")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, "Show all users", "model-a")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-b")
-    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", prompt_version="2")
-    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", rules_version="2")
+    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", prompt_version="99")
+    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", rules_version="99")
 
-    monkeypatch.setattr(cache_module, "PROMPT_VERSION", "9")
+    monkeypatch.setattr(cache_module, "PROMPT_VERSION", "99")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
-    monkeypatch.setattr(cache_module, "PROMPT_VERSION", "1")
-    monkeypatch.setattr(cache_module, "RULES_VERSION", "9")
+    monkeypatch.setattr(cache_module, "PROMPT_VERSION", original_prompt_version)
+    monkeypatch.setattr(cache_module, "RULES_VERSION", "99")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
+    monkeypatch.setattr(cache_module, "RULES_VERSION", original_rules_version)
 
 
 def test_build_cache_key_excludes_secrets_and_credentials(monkeypatch) -> None:

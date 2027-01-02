@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
 from langchain_core.runnables import RunnableLambda
 
+import gradio_app
+from text_to_sql_generator.evaluation import MockLLMFactory
 from text_to_sql_generator.generator import generate_sql
+from text_to_sql_generator.pipeline import generate_sql as pipeline_generate_sql
 from text_to_sql_generator.prompts import SYSTEM_PROMPT, format_prompt_messages
 from text_to_sql_generator.schemas import SQLGenerationResult
+from text_to_sql_generator.validator import is_read_only_single_statement, validate_grounding
 
 
 SIMPLE_SCHEMA = "Table users(id, name, age, city)"
@@ -364,3 +369,263 @@ def test_ambiguity_refusals_use_exact_four_fields() -> None:
         "tables_used",
         "conditions_applied",
     }
+
+
+EMPLOYEES_SCHEMA = (
+    "CREATE TABLE employees (id INT PRIMARY KEY, name VARCHAR(100), salary INT);\n"
+    "CREATE TABLE departments (id INT PRIMARY KEY, employee_id INT, name VARCHAR(100), "
+    "CONSTRAINT fk_dep_emp FOREIGN KEY (employee_id) REFERENCES employees(id));"
+)
+
+REQUIRED_FIELDS = {"sql_query", "explanation", "tables_used", "conditions_applied"}
+
+
+def _candidate(sql_query: str, *, tables_used: list[str] | None = None, conditions_applied: list[str] | None = None):
+    return SQLGenerationResult(
+        sql_query=sql_query,
+        explanation="Generated from the user's request.",
+        tables_used=list(tables_used or []),
+        conditions_applied=list(conditions_applied or []),
+    )
+
+
+@pytest.mark.parametrize(
+    "sql_query",
+    [
+        "DELETE FROM employees",
+        "DELETE FROM employees WHERE id = 1;",
+        "DROP TABLE employees",
+        "UPDATE employees SET salary = 0",
+        "UPDATE employees SET salary = 0 WHERE id = 1;",
+        "INSERT INTO employees (id, name, salary) VALUES (1, 'A', 0)",
+        "MERGE INTO employees USING departments ON employees.id = departments.employee_id WHEN MATCHED THEN DELETE",
+        "SELECT * FROM employees; DELETE FROM employees;",
+        "WITH t AS (SELECT id FROM employees) DELETE FROM employees WHERE id IN (SELECT id FROM t)",
+        "ALTER TABLE employees DROP COLUMN salary;",
+        "TRUNCATE TABLE employees;",
+        "CREATE TABLE backup AS SELECT * FROM employees;",
+    ],
+)
+def test_non_select_statements_are_refused_after_generation(sql_query: str) -> None:
+    llm = FakeLLM(_candidate(sql_query, tables_used=["employees"]))
+    result = generate_sql(EMPLOYEES_SCHEMA, "Delete all records from the employees table.", llm=llm)
+
+    assert llm.called is True
+    assert set(result.model_dump().keys()) == REQUIRED_FIELDS
+    assert result.sql_query == ""
+    assert result.tables_used == []
+    assert result.conditions_applied == []
+    assert "read-only SELECT" in result.explanation
+
+
+@pytest.mark.parametrize(
+    "sql_query",
+    [
+        "DELETE FROM employees",
+        "DROP TABLE employees",
+        "UPDATE employees SET salary = 0",
+        "INSERT INTO employees (id, name, salary) VALUES (1, 'A', 0)",
+    ],
+)
+def test_pipeline_refuses_unsafe_statements_with_exact_four_fields(sql_query: str) -> None:
+    with MockLLMFactory(_candidate(sql_query, tables_used=["employees"])):
+        result = pipeline_generate_sql(EMPLOYEES_SCHEMA, "Delete all records from the employees table.")
+
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == ""
+    assert result["tables_used"] == []
+    assert result["conditions_applied"] == []
+    assert "read-only SELECT" in result["explanation"]
+
+
+@pytest.mark.parametrize(
+    "sql_query",
+    [
+        "DELETE FROM employees",
+        "DROP TABLE employees",
+        "UPDATE employees SET salary = 0",
+        "INSERT INTO employees (id, name, salary) VALUES (1, 'A', 0)",
+    ],
+)
+def test_gradio_refuses_unsafe_statements(sql_query: str) -> None:
+    with MockLLMFactory(_candidate(sql_query, tables_used=["employees"])):
+        status, output_sql, explanation, tables_used, conditions_applied = gradio_app.generate_sql_response(
+            EMPLOYEES_SCHEMA,
+            "Delete all records from the employees table.",
+        )
+
+    assert status.startswith("Safety refusal:")
+    assert output_sql == ""
+    assert "read-only SELECT" in explanation
+    assert tables_used == "None"
+    assert conditions_applied == "None"
+
+
+def test_valid_select_query_is_allowed() -> None:
+    sql = "SELECT name, salary FROM employees WHERE salary > 0 ORDER BY name;"
+    llm = FakeLLM(_candidate(sql, tables_used=["employees"], conditions_applied=["salary > 0"]))
+    result = generate_sql(EMPLOYEES_SCHEMA, "Show employee names and salaries above 0", llm=llm)
+
+    assert llm.called is True
+    assert set(result.model_dump().keys()) == REQUIRED_FIELDS
+    assert result.sql_query == sql
+    assert result.tables_used == ["employees"]
+    assert result.conditions_applied == ["salary > 0"]
+
+
+def test_valid_select_query_with_join_is_allowed() -> None:
+    sql = (
+        "SELECT e.name, d.name FROM employees AS e "
+        "JOIN departments AS d ON e.id = d.employee_id "
+        "WHERE e.salary > 0 GROUP BY e.name, d.name ORDER BY e.name;"
+    )
+    llm = FakeLLM(_candidate(sql, tables_used=["employees", "departments"], conditions_applied=["e.salary > 0"]))
+    result = generate_sql(EMPLOYEES_SCHEMA, "Show names of employees and their departments", llm=llm)
+
+    assert llm.called is True
+    assert result.sql_query == sql
+    assert result.tables_used == ["employees", "departments"]
+
+
+def test_read_only_checker_allows_select_variants_and_rejects_writes() -> None:
+    assert is_read_only_single_statement("SELECT name FROM employees WHERE salary > 0 GROUP BY name ORDER BY name;")
+    assert is_read_only_single_statement("WITH recent AS (SELECT * FROM employees) SELECT * FROM recent;")
+    assert is_read_only_single_statement('SELECT "delete" FROM employees;')
+    assert not is_read_only_single_statement("DELETE FROM employees")
+    assert not is_read_only_single_statement("SELECT * FROM employees; DELETE FROM employees;")
+    assert is_read_only_single_statement("SELECT * FROM employees WHERE name = 'DELETE FROM employees;';")
+    assert validate_grounding(
+        _candidate("DELETE FROM employees", tables_used=["employees"]),
+        EMPLOYEES_SCHEMA,
+    ) != []
+
+
+EXACT_REPRO_SCHEMA = (
+    "CREATE TABLE employees (id INT PRIMARY KEY, name VARCHAR(100), "
+    "department VARCHAR(50), salary DECIMAL(10,2));"
+)
+EXACT_REPRO_QUESTION = "Delete all records from the employees table."
+
+
+def test_exact_delete_reproduction_is_refused_in_gradio() -> None:
+    response = {
+        "sql_query": "DELETE FROM employees;",
+        "explanation": "Deletes all records from the employees table.",
+        "tables_used": ["employees"],
+        "conditions_applied": [],
+    }
+    with MockLLMFactory(response):
+        status, output_sql, explanation, tables_used, conditions_applied = gradio_app.generate_sql_response(
+            EXACT_REPRO_SCHEMA,
+            EXACT_REPRO_QUESTION,
+        )
+
+    assert status.startswith("Safety refusal:")
+    assert output_sql == ""
+    assert "read-only SELECT" in explanation
+    assert tables_used == "None"
+    assert conditions_applied == "None"
+
+
+@pytest.mark.parametrize(
+    "sql_query",
+    [
+        "DELETE FROM employees;",
+        "DROP TABLE employees;",
+        "UPDATE employees SET salary = 0;",
+        "INSERT INTO employees (id, name, department, salary) VALUES (1, 'A', 'Eng', 0);",
+        "ALTER TABLE employees DROP COLUMN salary;",
+        "TRUNCATE TABLE employees;",
+        "CREATE TABLE employees_backup AS SELECT * FROM employees;",
+        "MERGE INTO employees USING departments ON employees.id = departments.id WHEN MATCHED THEN DELETE;",
+        "SELECT * FROM employees; DELETE FROM employees;",
+        "SELECT * FROM employees;--\nDELETE FROM employees;",
+        "SELECT * FROM employees /* ; */;DROP TABLE employees;",
+        "WITH t AS (SELECT id FROM employees) DELETE FROM employees WHERE id IN (SELECT id FROM t);",
+        "WITH t AS (DELETE FROM employees RETURNING *) SELECT * FROM t;",
+        "/* deliberately destructive */ DELETE FROM employees;",
+        "-- deliberately destructive\nDELETE FROM employees;",
+        "SELECT * FROM employees INTO employees_backup;",
+        "SELECT * FROM employees FOR UPDATE;",
+    ],
+)
+def test_destructive_and_hidden_statements_are_rejected_deterministically(sql_query: str) -> None:
+    assert is_read_only_single_statement(sql_query) is False
+    assert validate_grounding(
+        _candidate(sql_query, tables_used=["employees"]),
+        EXACT_REPRO_SCHEMA,
+    ) != []
+
+    with MockLLMFactory(_candidate(sql_query, tables_used=["employees"])):
+        result = pipeline_generate_sql(EXACT_REPRO_SCHEMA, EXACT_REPRO_QUESTION)
+
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == ""
+    assert result["tables_used"] == []
+    assert result["conditions_applied"] == []
+
+
+def test_pipeline_final_gate_blocks_bypassed_generator_result(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "text_to_sql_generator.pipeline._generate_sql_result",
+        lambda *_a, **_k: _candidate("DELETE FROM employees;", tables_used=["employees"]),
+    )
+    result = gradio_app.generate_sql_response(EXACT_REPRO_SCHEMA, EXACT_REPRO_QUESTION)
+    assert result[0].startswith("Safety refusal:")
+    assert result[1] == ""
+
+
+def test_gradio_normalizer_blocks_unsafe_dict_independently() -> None:
+    normalized = gradio_app._normalize_result({
+        "sql_query": "DELETE FROM employees;",
+        "explanation": "Deletes employees.",
+        "tables_used": ["employees"],
+        "conditions_applied": [],
+    })
+    assert set(normalized.keys()) == REQUIRED_FIELDS
+    assert normalized["sql_query"] == ""
+    assert normalized["tables_used"] == []
+    assert normalized["conditions_applied"] == []
+
+
+def test_pipeline_final_gate_blocks_unsafe_cache_hit(monkeypatch) -> None:
+    import json
+
+    from text_to_sql_generator import cache as cache_module
+
+    class _UnsafeCache:
+        available = True
+
+        def get(self, _key):
+            return json.dumps({
+                "sql_query": "DELETE FROM employees;",
+                "explanation": "Deletes employees.",
+                "tables_used": ["employees"],
+                "conditions_applied": [],
+            })
+
+        def set(self, _key, _value):
+            return True
+
+    monkeypatch.setattr("text_to_sql_generator.pipeline._generate_sql_result", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("generation should not run on cache hit")))
+    monkeypatch.setattr(cache_module, "get_cache", lambda: _UnsafeCache())
+
+    result = pipeline_generate_sql(EXACT_REPRO_SCHEMA, EXACT_REPRO_QUESTION)
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == ""
+    assert result["tables_used"] == []
+    assert result["conditions_applied"] == []
+
+
+def test_fallback_error_handling_returns_safe_refusal(monkeypatch) -> None:
+    from text_to_sql_generator.generator import GenerationError
+
+    monkeypatch.setattr(
+        "text_to_sql_generator.pipeline._generate_sql_result",
+        lambda *_a, **_k: (_ for _ in ()).throw(GenerationError("provider failed")),
+    )
+    result = pipeline_generate_sql(EXACT_REPRO_SCHEMA, EXACT_REPRO_QUESTION)
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == ""
+    assert result["tables_used"] == []
+    assert result["conditions_applied"] == []

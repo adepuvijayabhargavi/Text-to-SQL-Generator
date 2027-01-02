@@ -7,6 +7,7 @@ from typing import Any
 import gradio as gr
 
 from text_to_sql_generator.pipeline import generate_sql
+from text_to_sql_generator.validator import is_read_only_single_statement, safe_refusal
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "sql_query",
@@ -30,7 +31,7 @@ def _normalize_result(result: Any) -> dict[str, Any]:
             "tables_used": [],
             "conditions_applied": [],
         }
-    return {
+    normalized = {
         "sql_query": result.get("sql_query", "") if isinstance(result.get("sql_query"), str) else "",
         "explanation": (
             result.get("explanation", "") if isinstance(result.get("explanation"), str) else ""
@@ -46,6 +47,11 @@ def _normalize_result(result: Any) -> dict[str, Any]:
             else []
         ),
     }
+    if normalized["sql_query"].strip() and not is_read_only_single_statement(normalized["sql_query"]):
+        return safe_refusal(
+            "Cannot generate SQL because only a single read-only SELECT query is allowed."
+        ).model_dump()
+    return normalized
 
 
 def _format_list(values: list[Any]) -> str:
