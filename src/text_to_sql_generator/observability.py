@@ -44,11 +44,13 @@ _SECRET_ENV_NAMES: tuple[str, ...] = (
     "GOOGLE_API_KEY",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_PUBLIC_KEY",
+    "REDIS_URL",
 )
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[A-Za-z0-9_-]{6,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
+    re.compile(r"://[^\s/@:]+:[^\s/@]+@", re.IGNORECASE),
 )
 _MAX_METADATA_STRING_LENGTH = 128
 
@@ -77,7 +79,7 @@ def redact_secrets(text: str) -> str:
     secret_values.extend(
         value.strip()
         for name, value in os.environ.items()
-        if any(token in name.upper() for token in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+        if any(token in name.upper() for token in ("KEY", "TOKEN", "SECRET", "PASSWORD", "URL"))
     )
     for value in sorted({v for v in secret_values if len(v) >= 6}, key=len, reverse=True):
         redacted = redacted.replace(value, "[REDACTED]")

@@ -144,12 +144,14 @@ def test_build_cache_key_is_deterministic_and_normalizes_inputs() -> None:
 def test_build_cache_key_changes_when_schema_question_model_or_versions_change(monkeypatch) -> None:
     original_prompt_version = cache_module.PROMPT_VERSION
     original_rules_version = cache_module.RULES_VERSION
+    original_validator_version = cache_module.VALIDATOR_VERSION
     base = cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
     assert base != cache_module.build_cache_key("Table users(id, name)", SIMPLE_QUESTION, "model-a")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, "Show all users", "model-a")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-b")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", prompt_version="99")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", rules_version="99")
+    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a", validator_version="99")
 
     monkeypatch.setattr(cache_module, "PROMPT_VERSION", "99")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
@@ -157,6 +159,9 @@ def test_build_cache_key_changes_when_schema_question_model_or_versions_change(m
     monkeypatch.setattr(cache_module, "RULES_VERSION", "99")
     assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
     monkeypatch.setattr(cache_module, "RULES_VERSION", original_rules_version)
+    monkeypatch.setattr(cache_module, "VALIDATOR_VERSION", "99")
+    assert base != cache_module.build_cache_key(SIMPLE_SCHEMA, SIMPLE_QUESTION, "model-a")
+    monkeypatch.setattr(cache_module, "VALIDATOR_VERSION", original_validator_version)
 
 
 def test_build_cache_key_excludes_secrets_and_credentials(monkeypatch) -> None:
@@ -245,6 +250,50 @@ def test_cache_miss_generates_and_writes_with_configured_ttl(monkeypatch) -> Non
     assert key == fake.get_keys[0]
     assert ttl == 42
     assert json.loads(payload) == GOOD_RESULT
+
+
+def test_expired_cache_entry_is_a_miss_and_refreshes_cache(monkeypatch) -> None:
+    class ExpiringRedis(FakeRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expiry: dict[str, float] = {}
+            self.now = 1000.0
+
+        def get(self, key: str) -> Any:
+            self.get_keys.append(key)
+            if self.expiry.get(key, float("inf")) <= self.now:
+                self.store.pop(key, None)
+                return None
+            return self.store.get(key)
+
+        def set(self, key: str, value: str, *, ex: int | None = None) -> None:
+            self.set_calls.append((key, value, ex))
+            self.store[key] = value
+            self.expiry[key] = self.now + (ex or 0)
+
+    fake = ExpiringRedis()
+    _install_cache(monkeypatch, fake, ttl=30)
+    calls: list[tuple[str, str]] = []
+
+    def _fake_generation(schema_context: str, question: str) -> SQLGenerationResult:
+        calls.append((schema_context, question))
+        return GOOD_MODEL_RESULT
+
+    monkeypatch.setattr(pipeline_module, "_generate_sql_result", _fake_generation)
+
+    first = generate_sql(SIMPLE_SCHEMA, SIMPLE_QUESTION)
+    assert first == GOOD_RESULT
+    assert len(calls) == 1
+    assert len(fake.set_calls) == 1
+
+    fake.now += 31
+    second = generate_sql(SIMPLE_SCHEMA, SIMPLE_QUESTION)
+
+    assert second == GOOD_RESULT
+    assert len(calls) == 2
+    assert len(fake.get_keys) == 2
+    assert len(fake.set_calls) == 2
+    assert fake.set_calls[1][2] == 30
 
 
 def test_invalid_cached_payload_becomes_miss_and_is_overwritten(monkeypatch) -> None:

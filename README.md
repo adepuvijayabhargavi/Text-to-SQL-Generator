@@ -104,7 +104,7 @@ Set these environment variables (or placeholder-free values in `.env`; see `.env
 - `LANGFUSE_HOST` (optional, defaults to `https://cloud.langfuse.com`)
 - `LANGFUSE_ENABLED` (optional, defaults to `true`; set to `false` to disable)
 
-`pipeline.generate_sql()` is the main trace boundary with spans for input validation, preflight validation, LLM generation, and post-validation. Only safe metadata is recorded (operation, stage, status, duration, model identifier, refusal flag, counts); API keys, authorization headers, and raw schema/question content are never traced. Tracing failures never interrupt SQL generation.
+`pipeline.generate_sql()` is the main trace boundary with spans for input validation, cache lookup/write (when Redis is enabled), preflight validation, LLM generation, post-validation, and final read-only safety validation. Only allowlisted safe metadata is recorded (operation, stage, status, duration, model identifier, refusal flag, cache status, counts); API keys, authorization headers, URL credentials, Redis URLs, and raw schema/question/SQL content are never traced. Tracing failures never interrupt SQL generation.
 
 To run **without** Langfuse, leave `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` unset (or use the placeholders from `.env.example`), set `LANGFUSE_ENABLED=false`, or install without the `[langfuse]` extra. All features work normally.
 
@@ -127,23 +127,29 @@ Configure these environment variables (or placeholder-free values in `.env`; see
 - `REDIS_URL` (default `redis://localhost:6379/0`; placeholder or empty values disable caching)
 - `REDIS_TTL_SECONDS` (default `3600`; must be a positive integer)
 
-Cache keys are deterministic SHA256 hashes derived from normalized schema context, normalized user question, model identifier, prompt version, and validator/rules version (`t2sql:v1:<sha256>`). API keys, Redis URLs, and passwords are never included in keys, logs, reports, or error messages. Bump `PROMPT_VERSION` or `RULES_VERSION` in `cache.py` when prompt or validator rules change to invalidate older entries.
+Cache keys are deterministic SHA256 hashes derived from normalized schema context, normalized user question, model identifier, `PROMPT_VERSION`, `RULES_VERSION`, and `VALIDATOR_VERSION` (`t2sql:v1:<sha256>`). API keys, Redis URLs, and passwords are never included in keys, logs, reports, or error messages. Bump `PROMPT_VERSION`, `RULES_VERSION`, or `VALIDATOR_VERSION` in `cache.py` when prompts, rules, or validator logic change to invalidate older entries.
 
 Only validated, successfully generated SQL results that are non-empty, read-only single-statement queries and pass schema-grounding validation are cached. Refusals, malformed responses, errors, and unsafe or ungrounded SQL are never cached. Every cache hit is revalidated against the current schema and current validation rules; invalid or outdated entries safely become cache misses and are overwritten. Redis read/write/connection failures and timeouts are logged generically and fall back to normal uncached generation without interrupting it.
 
 `cache_status` (`disabled`, `hit`, `miss`, or `error`) is recorded only in safe observability metadata and is never added to the four-field response. To run **without** Redis, leave `REDIS_ENABLED=false` or unset; no Redis package or server is required, and tests use mocked backends only.
 
-## Gradio Interface and Deployment
-The Gradio frontend provides the same schema/question workflow and four-field output contract as the Streamlit app. Generated SQL is displayed only and is never executed.
+## Streamlit and Gradio Interfaces
+Both frontends provide the same schema/question workflow and four-field output contract. Generated SQL is displayed only and is never executed.
 
+Streamlit:
+```powershell
+streamlit run app.py
+```
+
+Gradio:
 ```powershell
 python gradio_app.py
 ```
 
-To deploy on Hugging Face Spaces, add a `requirements.txt` containing this package and its dependencies, set `GOOGLE_API_KEY` (and optionally `GEMINI_MODEL`) in the Space's repository secrets/environment variables, and use `gradio_app.py` as the app entry file. Never commit API keys or secrets.
+To deploy on Hugging Face Spaces, add a `requirements.txt` (for example via `uv pip compile pyproject.toml -o requirements.txt`), set `GOOGLE_API_KEY` (and optionally `GEMINI_MODEL`, `LANGFUSE_*`, `REDIS_*`) in the Space's repository secrets/environment variables, and use `gradio_app.py` as the app entry file. Never commit API keys or secrets.
 
 ## Evaluation Framework
-A deterministic evaluation dataset lives at `evaluation/dataset.jsonl` (14 JSONL cases covering valid generation, ambiguity, invalid/missing schema, ungrounded tables/columns, undeclared joins, prompt injection, and unanswerable questions). Every case runs sequentially through the real `pipeline.generate_sql()` and validator; only `generator.build_llm` is temporarily replaced with a mock in mocked mode and restored in a `finally` block. **Generated SQL is never executed.**
+A deterministic evaluation dataset lives at `evaluation/dataset.jsonl` (18 JSONL cases covering valid generation, aggregation/filtering, declared foreign-key joins, ambiguity, invalid/missing schema, ungrounded tables/columns, undeclared joins, prompt injection, destructive DELETE/UPDATE/DROP/INSERT requests, and unanswerable questions). Every case runs sequentially through the real `pipeline.generate_sql()` and validator; only `generator.build_llm` is temporarily replaced with a mock in mocked mode and restored in a `finally` block. **Generated SQL is never executed.**
 
 Run offline mocked evaluation (no Gemini API key or network calls required):
 ```powershell
@@ -182,7 +188,7 @@ result = generate_sql(
     "Table users(id, name, age, city)",
     "Show names of users older than 25",
 )
-print(result.model_dump())
+print(result)
 ```
 
 ## Running Tests
@@ -205,7 +211,7 @@ Tests use mocked LLM calls only and make no real Gemini API requests.
 - `src/text_to_sql_generator/generator.py`: ambiguity preflight and structured generation.
 - `src/text_to_sql_generator/pipeline.py`: public `generate_sql()` dict API and safe error handling.
 - `src/text_to_sql_generator/evaluation.py`: sequential evaluation engine, metrics, and secret-free report writers.
-- `evaluation/dataset.jsonl`: 14-case evaluation dataset.
+- `evaluation/dataset.jsonl`: 18-case evaluation dataset.
 - `evaluation/run_evaluation.py`: mocked/live evaluation CLI runner.
 - `evaluation/reports/`: generated JSON/CSV reports (gitignored).
 - `tests/`: unit tests for config, validator, generator, pipeline, CLI, Gradio, Langfuse observability, Redis caching, evaluation, and safety edge cases.

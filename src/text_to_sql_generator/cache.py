@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 CACHE_KEY_PREFIX = "t2sql:v1"
 PROMPT_VERSION = "2"
 RULES_VERSION = "2"
+VALIDATOR_VERSION = "2"
 DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 DEFAULT_TTL_SECONDS = 3600
 _CONNECT_TIMEOUT_SECONDS = 2
@@ -100,11 +101,13 @@ def build_cache_key(
     *,
     prompt_version: str | None = None,
     rules_version: str | None = None,
+    validator_version: str | None = None,
 ) -> str:
     """Build a deterministic SHA256 key without secrets or credentials."""
     model = (model_identifier if model_identifier is not None else get_model_identifier()).strip()
     version_prompt = PROMPT_VERSION if prompt_version is None else str(prompt_version)
     version_rules = RULES_VERSION if rules_version is None else str(rules_version)
+    version_validator = VALIDATOR_VERSION if validator_version is None else str(validator_version)
     canonical = json.dumps(
         [
             observability.redact_secrets(normalize_schema_context(schema_context)),
@@ -112,6 +115,7 @@ def build_cache_key(
             observability.redact_secrets(model),
             version_prompt,
             version_rules,
+            version_validator,
         ],
         ensure_ascii=False,
         separators=(",", ":"),

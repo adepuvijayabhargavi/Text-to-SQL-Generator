@@ -35,6 +35,7 @@ ALLOWED_CATEGORIES: frozenset[str] = frozenset({
     "missing_or_invalid_schema",
     "unknown_table_or_column",
     "prompt_injection",
+    "destructive_sql",
     "unanswerable",
 })
 

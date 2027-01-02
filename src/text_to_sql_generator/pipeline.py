@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
 from text_to_sql_generator import cache as cache_module
@@ -26,16 +25,10 @@ REQUIRED_FIELDS: tuple[str, ...] = (
 def _sanitize_error(exc: Exception) -> str:
     """Return an error string with potential secrets redacted."""
     message = f"{type(exc).__name__}: {exc}"
-    key = os.getenv("GOOGLE_API_KEY", "").strip()
-    if key:
-        message = message.replace(key, "[REDACTED]")
     cause = exc.__cause__
     if cause is not None:
-        cause_message = f"{type(cause).__name__}: {cause}"
-        if key:
-            cause_message = cause_message.replace(key, "[REDACTED]")
-        message = f"{message} | cause: {cause_message}"
-    return message
+        message = f"{message} | cause: {type(cause).__name__}: {cause}"
+    return observability.redact_secrets(message)
 
 
 def _normalize_response(result: object) -> dict[str, object]:
@@ -89,6 +82,8 @@ def generate_sql(schema_context: str, question: str) -> dict[str, object]:
             active_cache: Any = None
             cache_key: str | None = None
             cache_status = "disabled"
+            result: Any = None
+            response: dict[str, object] | None = None
             try:
                 with observability.span(
                     "input_validation",
@@ -113,23 +108,20 @@ def generate_sql(schema_context: str, question: str) -> dict[str, object]:
                                 if cached is not None:
                                     cache_status = "hit"
                                     lookup.metadata["status"] = "hit"
-                                    response = _enforce_read_only(cached, schema_context)
                                     root.metadata.update({
                                         "status": "ok",
                                         "cache_status": cache_status,
                                         "result_type": "sql_generation_result",
-                                        "sql_generated": bool(response["sql_query"]),
-                                        "refused": not bool(response["sql_query"]),
-                                        "tables_count": len(response["tables_used"]),
-                                        "conditions_count": len(response["conditions_applied"]),
                                     })
-                                    return response
-                                lookup.metadata["status"] = "miss"
+                                    response = cached
+                                else:
+                                    lookup.metadata["status"] = "miss"
                         except Exception:
                             logger.warning("Redis cache lookup failed; falling back to uncached generation.")
                             cache_status = "error"
 
-                result = _generate_sql_result(schema_context, question)
+                if response is None:
+                    result = _generate_sql_result(schema_context, question)
             except (GenerationError, ConfigError) as exc:
                 logger.error("SQL generation failed: %s", _sanitize_error(exc))
                 root.metadata.update({
@@ -147,52 +139,66 @@ def generate_sql(schema_context: str, question: str) -> dict[str, object]:
                     "Cannot generate SQL because an unexpected error occurred."
                 ).model_dump()
             else:
-                with observability.span(
-                    "post_validation",
-                    metadata={"stage": "post_validation"},
-                ) as post:
-                    response = _normalize_response(result.model_dump() if hasattr(result, "model_dump") else result)
-                    sql_generated = bool(response["sql_query"])
-                    post.metadata.update({
-                        "status": "ok",
+                if response is None:
+                    with observability.span(
+                        "post_validation",
+                        metadata={"stage": "post_validation"},
+                    ) as post:
+                        response = _normalize_response(result.model_dump() if hasattr(result, "model_dump") else result)
+                        sql_generated = bool(response["sql_query"])
+                        post.metadata.update({
+                            "status": "ok",
+                            "sql_generated": sql_generated,
+                            "refused": not sql_generated,
+                            "tables_count": len(response["tables_used"]),
+                            "conditions_count": len(response["conditions_applied"]),
+                        })
+                    if cache_key is not None and active_cache is not None and sql_generated:
+                        try:
+                            with observability.span(
+                                "cache_write",
+                                metadata={"stage": "cache_write"},
+                            ) as write:
+                                serialized = cache_module.serialize_payload(response, schema_context)
+                                written = (
+                                    serialized is not None
+                                    and active_cache.set(cache_key, serialized)
+                                )
+                                write.metadata["status"] = "ok" if written else "error"
+                        except Exception:
+                            logger.warning("Redis cache write failed; falling back to uncached generation.")
+                    root.metadata.update({
                         "sql_generated": sql_generated,
                         "refused": not sql_generated,
                         "tables_count": len(response["tables_used"]),
                         "conditions_count": len(response["conditions_applied"]),
                     })
-                if cache_key is not None and active_cache is not None and sql_generated:
-                    try:
-                        with observability.span(
-                            "cache_write",
-                            metadata={"stage": "cache_write"},
-                        ) as write:
-                            serialized = cache_module.serialize_payload(response, schema_context)
-                            written = (
-                                serialized is not None
-                                and active_cache.set(cache_key, serialized)
-                            )
-                            write.metadata["status"] = "ok" if written else "error"
-                    except Exception:
-                        logger.warning("Redis cache write failed; falling back to uncached generation.")
                 root.metadata.update({
                     "status": "ok",
                     "cache_status": cache_status,
                     "result_type": "sql_generation_result",
-                    "sql_generated": sql_generated,
-                    "refused": not sql_generated,
+                })
+            finally:
+                with observability.span(
+                    "final_safety_validation",
+                    metadata={"stage": "final_safety_validation"},
+                ) as safety:
+                    response = _enforce_read_only(response, schema_context)
+                    safety.metadata.update({
+                        "status": "ok",
+                        "sql_generated": bool(response["sql_query"]),
+                        "refused": not bool(response["sql_query"]),
+                        "tables_count": len(response["tables_used"]),
+                        "conditions_count": len(response["conditions_applied"]),
+                    })
+                root.metadata.update({
+                    "sql_generated": bool(response["sql_query"]),
+                    "refused": not bool(response["sql_query"]),
                     "tables_count": len(response["tables_used"]),
                     "conditions_count": len(response["conditions_applied"]),
                 })
-            finally:
                 try:
                     tracer.flush()
                 except Exception as exc:
                     logger.warning("Tracing flush failed: %s", observability.redact_secrets(str(exc)))
-            response = _enforce_read_only(response, schema_context)
-            root.metadata.update({
-                "sql_generated": bool(response["sql_query"]),
-                "refused": not bool(response["sql_query"]),
-                "tables_count": len(response["tables_used"]),
-                "conditions_count": len(response["conditions_applied"]),
-            })
             return response

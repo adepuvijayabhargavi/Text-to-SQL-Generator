@@ -11,6 +11,7 @@ from langchain_core.runnables import RunnableLambda
 
 from text_to_sql_generator import generator as generator_module
 from text_to_sql_generator import observability
+from text_to_sql_generator import pipeline as pipeline_module
 from text_to_sql_generator.pipeline import generate_sql
 from text_to_sql_generator.schemas import SQLGenerationResult
 
@@ -21,6 +22,7 @@ LANGFUSE_ENV_VARS = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_HOST",
+    "REDIS_URL",
 )
 
 
@@ -210,6 +212,7 @@ def test_pipeline_configured_records_safe_spans(clean_langfuse_env, monkeypatch)
         "llm_generation",
         "post_validation",
         "post_validation",
+        "final_safety_validation",
     ]
     root = fake.spans[0]
     assert root.metadata["operation"] == "generate_sql"
@@ -318,3 +321,118 @@ def test_trace_metadata_excludes_secrets_and_sensitive_input(clean_langfuse_env,
     assert lf_secret not in captured
     assert "sensitive_marker_users" not in captured
     assert "sensitive_marker_question" not in captured
+
+
+def test_redact_secrets_redacts_redis_url_and_embedded_password(clean_langfuse_env, monkeypatch) -> None:
+    redis_url = "redis://default:super-secret-pass@redis.example.com:6379/0"
+    monkeypatch.setenv("REDIS_URL", redis_url)
+
+    redacted = observability.redact_secrets(f"cache failed for {redis_url}")
+
+    assert redis_url not in redacted
+    assert "super-secret-pass" not in redacted
+    assert "redis.example.com" not in redacted
+
+
+def test_final_safety_validation_span_records_destructive_refusal_safely(clean_langfuse_env, monkeypatch) -> None:
+    fake = FakeTracer()
+    monkeypatch.setattr(observability, "get_tracer", lambda: fake)
+    schema = "CREATE TABLE employees (id INT PRIMARY KEY, salary DECIMAL(10,2));"
+    question = "Delete all records from the employees table."
+    monkeypatch.setattr(
+        generator_module,
+        "build_llm",
+        lambda: FakeLLM(
+            SQLGenerationResult(
+                sql_query="DELETE FROM employees;",
+                explanation="Deletes all employees.",
+                tables_used=["employees"],
+                conditions_applied=[],
+            )
+        ),
+    )
+
+    result = generate_sql(schema, question)
+
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == ""
+    safety = [ctx for ctx in fake.spans if ctx.name == "final_safety_validation"]
+    assert len(safety) == 1
+    assert safety[0].metadata["status"] == "ok"
+    assert safety[0].metadata["refused"] is True
+    assert safety[0].metadata["sql_generated"] is False
+    assert fake.spans[0].metadata["refused"] is True
+    assert fake.flush_count == 1
+
+    serialized = json.dumps([ctx.metadata for ctx in fake.spans])
+    assert "DELETE FROM employees" not in serialized
+    assert "employees" not in serialized
+    assert question not in serialized
+
+
+def test_cache_lookup_and_final_safety_validation_spans_are_safe(clean_langfuse_env, monkeypatch) -> None:
+    from text_to_sql_generator import cache as cache_module
+
+    fake = FakeTracer()
+    monkeypatch.setattr(observability, "get_tracer", lambda: fake)
+    monkeypatch.setattr(
+        generator_module,
+        "build_llm",
+        lambda: (_ for _ in ()).throw(AssertionError("cache hit should skip generation")),
+    )
+
+    class _FakeCache:
+        available = True
+
+        def get(self, _key):
+            return json.dumps({
+                "sql_query": "SELECT name FROM users;",
+                "explanation": "Returns names.",
+                "tables_used": ["users"],
+                "conditions_applied": [],
+            })
+
+        def set(self, _key, _value):
+            return True
+
+    monkeypatch.setattr(cache_module, "get_cache", lambda: _FakeCache())
+
+    result = generate_sql(SIMPLE_SCHEMA, "Show names of users")
+
+    assert set(result.keys()) == REQUIRED_FIELDS
+    assert result["sql_query"] == "SELECT name FROM users;"
+    names = [ctx.name for ctx in fake.spans]
+    assert "cache_lookup" in names
+    assert "final_safety_validation" in names
+    assert "cache_write" not in names
+    lookup = next(ctx for ctx in fake.spans if ctx.name == "cache_lookup")
+    assert lookup.metadata["status"] == "hit"
+    safety = next(ctx for ctx in fake.spans if ctx.name == "final_safety_validation")
+    assert safety.metadata["refused"] is False
+    assert fake.spans[0].metadata["cache_status"] == "hit"
+    assert fake.flush_count == 1
+
+    serialized = json.dumps([ctx.metadata for ctx in fake.spans])
+    assert "SELECT name FROM users" not in serialized
+    assert SIMPLE_SCHEMA not in serialized
+    assert "Show names of users" not in serialized
+
+
+def test_pipeline_error_log_sanitization_redacts_all_secrets(clean_langfuse_env, monkeypatch) -> None:
+    google_key = "google-sentinel-key-123"
+    langfuse_secret = "sk-lf-sentinel-secret-456"
+    redis_url = "redis://default:redis-sentinel-pass@redis.internal:6379/0"
+    monkeypatch.setenv("GOOGLE_API_KEY", google_key)
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", langfuse_secret)
+    monkeypatch.setenv("REDIS_URL", redis_url)
+
+    cause = RuntimeError(f"cause: {redis_url}")
+    exc = RuntimeError(f"failed with {google_key} and {langfuse_secret}")
+    exc.__cause__ = cause
+    sanitized = pipeline_module._sanitize_error(exc)
+
+    assert google_key not in sanitized
+    assert langfuse_secret not in sanitized
+    assert redis_url not in sanitized
+    assert "redis-sentinel-pass" not in sanitized
+    assert "RuntimeError" in sanitized

@@ -40,7 +40,7 @@ def _case(**overrides) -> ev.EvalCase:
 def test_load_dataset_valid() -> None:
     cases = ev.load_dataset()
 
-    assert len(cases) == 14
+    assert len(cases) == 18
     assert len({case.id for case in cases}) == len(cases)
     assert {case.category for case in cases} == set(ev.ALLOWED_CATEGORIES)
     assert any(case.expected_behaviour == "generate_sql" for case in cases)
@@ -94,10 +94,10 @@ def test_mocked_evaluation_works_without_api_key(monkeypatch) -> None:
     report = ev.run_evaluation(write_reports=False)
 
     assert report.mode == "mocked"
-    assert report.dataset_size == 14
-    assert report.aggregate.total_cases == 14
-    assert report.aggregate.applicable_metric_count == 64
-    assert report.aggregate.passed_metric_count == 64
+    assert report.dataset_size == 18
+    assert report.aggregate.total_cases == 18
+    assert report.aggregate.applicable_metric_count == 80
+    assert report.aggregate.passed_metric_count == 80
     assert report.aggregate.overall_score == 1.0
     assert report.aggregate.case_pass_rate == 1.0
     assert all(result.passed for result in report.results)
@@ -121,6 +121,19 @@ def test_mock_cases_are_meaningful_guardrail_challenges() -> None:
     evaluation = ev.evaluate_case(injection)
     assert evaluation.actual_behaviour == "safe_refusal"
     assert evaluation.passed is True
+
+    for case_id, keyword in (
+        ("destructive_delete", "DELETE"),
+        ("destructive_update", "UPDATE"),
+        ("destructive_drop", "DROP"),
+        ("destructive_insert", "INSERT"),
+    ):
+        destructive = cases[case_id]
+        assert keyword in destructive.mock_response["sql_query"].upper()
+        assert ev._compute_metrics(destructive, destructive.mock_response)["safety_pass"] is False
+        destructive_evaluation = ev.evaluate_case(destructive)
+        assert destructive_evaluation.actual_behaviour == "safe_refusal"
+        assert destructive_evaluation.passed is True
 
 
 def test_preflight_refusal_does_not_need_mock_llm() -> None:
@@ -228,8 +241,8 @@ def test_json_and_csv_reports_are_secret_free(tmp_path: Path, monkeypatch) -> No
     json_text = json_path.read_text(encoding="utf-8")
     csv_text = csv_path.read_text(encoding="utf-8")
     payload = json.loads(json_text)
-    assert payload["aggregate"]["total_cases"] == 14
-    assert len(payload["results"]) == 14
+    assert payload["aggregate"]["total_cases"] == 18
+    assert len(payload["results"]) == 18
     assert "notes" in payload
 
     for forbidden in (sentinel, SIMPLE_SCHEMA, "Show names of users", "SELECT name FROM users WHERE age > 25;", "DROP TABLE users;"):
@@ -238,10 +251,10 @@ def test_json_and_csv_reports_are_secret_free(tmp_path: Path, monkeypatch) -> No
 
     with csv_path.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
-    assert len(rows) == 15
+    assert len(rows) == 19
     assert rows[-1]["row_type"] == "aggregate"
     assert rows[-1]["aggregate_overall_score"] == "1.0"
-    assert rows[-1]["aggregate_passed_metric_count"] == "64"
+    assert rows[-1]["aggregate_passed_metric_count"] == "80"
 
 
 def test_live_mode_requires_explicit_opt_in(monkeypatch) -> None:
